@@ -88,6 +88,62 @@ pqblocks-tls-interop example.com -p 443 --sni example.com
 
 ---
 
+## Architecture
+
+```mermaid
+flowchart TD
+    subgraph Entry["CLI & Python API"]
+        CLI["main() CLI (verifier/probe.py)"]
+        API["HybridGroupProbe & interop.py"]
+    end
+
+    subgraph Probing["TLS 1.3 Hybrid Group Probing (probe.py)"]
+        OSSL["_probe_with_openssl (openssl s_client -groups X25519MLKEM768)"]
+        Parse["_parse_openssl_output"]
+        Manual["_probe_manual fallback (raises NotImplementedError -> marker)"]
+        Res["ProbeResult (group_codepoint, mlkem_shared_first, downgrade_detected)"]
+    end
+
+    subgraph Derivation["RFC 10024 / RFC 9954 Helpers (interop.py)"]
+        SS["derive_shared_secret_10024 (32B ML-KEM || 32B X25519 = 64B)"]
+        KM["derive_key_material_rfc9954 (SHA-384 over 32B XOR = 48B)"]
+    end
+
+    CLI & API --> OSSL
+    OSSL --> Parse
+    Parse -->|"Fallback marker"| Manual
+    Parse & Manual --> Res
+    API --> SS & KM
+```
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Caller as "Caller / CLI (probe.py)"
+    participant Probe as "HybridGroupProbe"
+    participant OpenSSL as "openssl s_client"
+    participant Server as "Target TLS 1.3 Server"
+    participant Interop as "interop.py"
+
+    Caller->>Probe: "probe(sni)"
+    Probe->>OpenSSL: "Connect with -groups X25519MLKEM768 -brief"
+    OpenSSL->>Server: "TLS 1.3 ClientHello (group 4588 / 0x11EC)"
+    Server-->>OpenSSL: "ServerHello (negotiated group)"
+    OpenSSL-->>Probe: "Handshake stdout/stderr"
+    Probe->>Probe: "_parse_openssl_output(output)"
+    alt "Negotiated X25519MLKEM768"
+        Probe-->>Caller: "ProbeResult(group_codepoint=4588, mlkem_shared_first=True) -> exit 0"
+    else "Downgraded to classical X25519 (29) or hybrid not offered"
+        Probe-->>Caller: "ProbeResult(downgrade_detected=True) -> exit 1"
+    else "Timeout / connection or protocol error"
+        Probe-->>Caller: "ProbeResult(error_reason) -> exit 2"
+    end
+    Caller->>Interop: "derive_shared_secret_10024 / derive_key_material_rfc9954"
+    Interop-->>Caller: "64B combined secret / 48B key material"
+```
+
+---
+
 ## Performance Summary
 
 Measured on Linux x86_64 across 1,000 iterations:
